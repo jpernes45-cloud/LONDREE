@@ -1,0 +1,1 @@
+{"name": "LONDREE Customer", "short_name": "LONDREE", "start_url": ".", "display": "standalone", "background_color": "#0b1320", "theme_color": "#00d084", "icons": [{"src": "assets/logo.png", "sizes": "192x192", "type": "image/png"}, {"src": "assets/logo.png", "sizes": "512x512", "type": "image/png"}]}

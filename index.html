@@ -1,0 +1,353 @@
+
+<!DOCTYPE html><html lang="en"><head>
+<meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>LONDREE • Customer</title>
+<link rel="icon" href="assets/logo.png"/>
+<link rel="manifest" href="manifest.webmanifest"/>
+<link rel="stylesheet" href="style.css?v=v1761309478"/>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+if('serviceWorker' in navigator){ navigator.serviceWorker.register('sw.js'); }
+</script>
+<script type="module">
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+const sb = createClient('https://wxkepyqoquhjaizxtfrz.supabase.co','eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Ind4a2VweXFvcXVoamFpenh0ZnJ6Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjA5NjUzNzUsImV4cCI6MjA3NjU0MTM3NX0.lUsgPZDgjlkIZHn58UZvwE-zbAFsj29IqDeQVl6jCkc');
+const el = (q, ctx=document)=>ctx.querySelector(q);
+const els = (q, ctx=document)=>Array.from(ctx.querySelectorAll(q));
+const fmt = (iso)=> new Date(iso).toLocaleString();
+const gmaps = (lat,lng)=> `https://www.google.com/maps?q=${lat},${lng}`;
+function toast(msg){ const t=document.createElement('div'); t.className='toast'; t.textContent=msg; document.body.appendChild(t); setTimeout(()=>t.classList.add('show'),10); setTimeout(()=>{ t.classList.remove('show'); setTimeout(()=>t.remove(),250); },2000); }
+
+let state = { me:null, pin:null, map:null, pinMarker:null, shops:[], shopFilter:'' };
+let chan=null, poll=null, deferredPrompt=null;
+
+// Install banner logic
+const INSTALLED_FLAG = 'londree_installed';
+const DISMISSED_FLAG = 'londree_install_dismissed';
+function isStandalone(){ return window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone===true; }
+if(isStandalone()) localStorage.setItem(INSTALLED_FLAG,'true');
+function shouldShowBanner(){ if(localStorage.getItem(INSTALLED_FLAG)==='true') return false; if(localStorage.getItem(DISMISSED_FLAG)==='true') return false; if(isStandalone()) return false; return true; }
+window.addEventListener('appinstalled', ()=>{ localStorage.setItem(INSTALLED_FLAG,'true'); const b=document.getElementById('installBanner'); if(b) b.remove(); });
+window.addEventListener('beforeinstallprompt', (e)=>{ e.preventDefault(); deferredPrompt=e; if(shouldShowBanner()) showInstallBanner(); });
+function showInstallBanner(){
+  if(document.getElementById('installBanner')) return;
+  if(!shouldShowBanner()) return;
+  const b=document.createElement('div');
+  b.id='installBanner'; b.className='install-banner';
+  b.innerHTML='<div><b>Install LONDREE</b><div class="small">Add to Home Screen for faster access.</div></div><div class="actions"><button id="btnInstall" class="btn btn-primary">Install</button><button id="btnDismiss" class="btn btn-ghost">Not now</button></div>';
+  document.body.appendChild(b);
+  document.getElementById('btnDismiss').onclick=()=>{ localStorage.setItem(DISMISSED_FLAG,'true'); b.remove(); };
+  document.getElementById('btnInstall').onclick=async()=>{ if(deferredPrompt){ deferredPrompt.prompt(); await deferredPrompt.userChoice; deferredPrompt=null; } b.remove(); };
+}
+window.addEventListener('load', ()=>{ if(shouldShowBanner()) setTimeout(showInstallBanner, 800); });
+
+// Session & UI helpers
+function saveSession(){ localStorage.setItem('londree_customer', JSON.stringify(state.me)); }
+function loadSession(){ const x=localStorage.getItem('londree_customer'); if(x) state.me=JSON.parse(x); }
+function show(id){ ['loginCard','shopCard','activeCard'].forEach(k=>document.getElementById(k).classList.add('hidden')); document.getElementById(id).classList.remove('hidden'); }
+function setGreeting(){ const g=document.getElementById('greeting'); if(!g) return; g.textContent = state.me?.full_name ? `Hello, ${state.me.full_name}` : 'Hello'; }
+
+function attachRealtime(){
+  if(!state.me?.id) return;
+  if(chan) try{ sb.removeChannel(chan); }catch(_){}
+  chan=sb.channel('cust-'+state.me.id).on('postgres_changes',{event:'*',schema:'public',table:'orders',filter:`customer_id=eq.${state.me.id}`},()=> renderActive()).subscribe(s=>{ if(s==='SUBSCRIBED') renderActive(); });
+  if(poll) clearInterval(poll); poll=setInterval(()=> renderActive(), 1000);
+}
+function cleanupRealtime(){ try{ if(chan) sb.removeChannel(chan);}catch(_){ } chan=null; if(poll){ clearInterval(poll); poll=null; } }
+
+function doLogout(){ localStorage.removeItem('londree_customer'); cleanupRealtime(); state.me=null; setGreeting(); show('loginCard'); toast('Logged out'); }
+
+async function ensureProfile(){
+  const {data, error} = await sb.from('customers').upsert({
+    full_name: state.me.full_name, contact: state.me.contact, address: state.me.address, email: state.me.email || null,
+    pin_lat: state.me.pin?.lat ?? null, pin_lng: state.me.pin?.lng ?? null
+  }, { onConflict: 'contact' }).select().single();
+  if(error){ console.error(error); toast('Save profile failed'); return; }
+  state.me.id = data.id; saveSession();
+}
+
+async function login(){
+  const full_name = document.getElementById('full_name').value.trim();
+  const contact = document.getElementById('contact').value.trim();
+  const address = document.getElementById('address').value.trim();
+  const email = document.getElementById('email').value.trim();
+  if(!full_name || !contact || !address) return toast('Fill name, contact, address');
+  state.me = { full_name, contact, address, email, pin: state.pin };
+  await ensureProfile();
+  attachRealtime();
+  await loadShops();
+  setGreeting();
+  show('shopCard'); renderActive();
+}
+
+// Shops + search
+async function loadShops(){
+  const {data, error} = await sb.from('shops').select('id,name, barangay').order('name');
+  if(error) return toast('Load shops failed');
+  state.shops = data || [];
+  renderShopList();
+}
+function renderShopList(){
+  const list=document.getElementById('shopList'); list.innerHTML='';
+  const q = (state.shopFilter||'').toLowerCase().trim();
+  const items = state.shops.filter(s=> s.name.toLowerCase().includes(q));
+  if(items.length===0){
+    const div=document.createElement('div'); div.className='item'; div.textContent='No shops found'; list.appendChild(div); return;
+  }
+  items.forEach(s=>{
+    const div=document.createElement('div'); div.className='item';
+    div.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center">
+      <div><div style="font-weight:700">${s.name}</div><div class="small">Barangay: ${s.barangay || '-'}</div></div>
+      <button class="btn btn-primary">Pick Up Now</button>
+    </div>`;
+    div.querySelector('button').onclick = ()=> createOrder(s.id);
+    list.appendChild(div);
+  });
+}
+document.addEventListener('input', (e)=>{
+  if(e.target && e.target.id==='shopSearch'){ state.shopFilter = e.target.value; renderShopList(); }
+});
+
+async function createOrder(shop_id){
+  if(!state.me?.id) await ensureProfile();
+  const {error} = await sb.from('orders').insert({
+    customer_id: state.me.id, shop_id, status:'FOR_PICKUP',
+    pin_lat: state.me.pin?.lat, pin_lng: state.me.pin?.lng,
+    address: state.me.address, customer_name: state.me.full_name, customer_contact: state.me.contact
+  });
+  if(error) return toast(error.message);
+  toast('Order created'); show('activeCard'); renderActive();
+}
+
+// Active + history
+async function fetchActive(){
+  const {data} = await sb.from('orders')
+    .select('*, shops(name), riders(full_name)')
+    .eq('customer_id', state.me.id)
+    .in('status', ['FOR_PICKUP','DROP_IN_SHOP','IN_WASH','READY_FOR_DELIVERY','FOR_DELIVERY'])
+    .order('created_at', {ascending:false}).limit(1);
+  return data?.[0] || null;
+}
+async function fetchHistory(){
+  const {data} = await sb.from('orders')
+    .select('*')
+    .eq('customer_id', state.me.id)
+    .order('created_at', {ascending:false}).limit(50);
+  return data || [];
+}
+function statusLabel(o){
+  const s = o?.status;
+  if(s==='FOR_PICKUP'){
+    return o?.rider_id ? 'Accepted' : 'Waiting for rider to accept.';
+  }
+  if(s==='DROP_IN_SHOP' || s==='IN_WASH') return 'Laundry is in shop.';
+  if(s==='READY_FOR_DELIVERY') return 'Waiting for your delivery request.';
+  if(s==='FOR_DELIVERY'){
+    return (o?.delivery_rider_id || o?.rider_id)
+      ? 'Rider is on the way.'
+      : 'Waiting for the rider to accept your delivery request.';
+  }
+  if(s==='COMPLETED') return 'Completed!';
+  if(s==='CANCELLED') return 'Cancelled.';
+  return s || '-';
+}
+
+function startCancel(btn, oid, remain){
+  let left = typeof remain==='number' ? remain : 5;
+  if(left<=0){ btn.disabled=true; btn.classList.remove('btn-danger'); btn.classList.add('btn-ghost'); btn.textContent='Cancel (expired)'; return; }
+  btn.textContent = `Cancel (${left})`;
+  const t=setInterval(()=>{ 
+    left--; btn.textContent = `Cancel (${left})`; 
+    if(left<=0){ clearInterval(t); btn.disabled=true; btn.classList.remove('btn-danger'); btn.classList.add('btn-ghost'); btn.textContent='Cancel (expired)'; }
+  },1000);
+  btn.onclick = async ()=>{ clearInterval(t); await sb.from('orders').update({status:'CANCELLED'}).eq('id', oid); toast('Order cancelled'); renderActive(); };
+}
+
+async function renderActive(){
+  const active = await fetchActive();
+  const body = document.getElementById('activeBody'); 
+  if(!active){ body.innerHTML='<div class="item">No active order.</div>'; return; }
+  body.innerHTML='';
+  const fee=60, laundry=Number(active.price||0), total = laundry? laundry+fee : null;
+  const priceRow = laundry
+    ? `<div>Price</div><div>₱${laundry.toFixed(0)} (Laundry)</div>
+       <div>Fee</div><div>₱${fee.toFixed(0)} (Pickup+Delivery)</div>
+       <div>Total</div><div><b>₱${total.toFixed(0)}</b></div>`
+    : `<div>Price</div><div>-</div>`;
+
+  const mapLink = (active.pin_lat && active.pin_lng) ? `<a href="${gmaps(active.pin_lat,active.pin_lng)}" class="badge" target="_blank">Open Pin in Google Maps</a>` : '';
+
+  const div=document.createElement('div'); div.className='item';
+  div.innerHTML = `
+    <div class="kv">
+      <div>Shop</div><div>${active.shops?.name || '-'}</div>
+      <div>Status</div><div>${statusLabel(active)}</div>
+      <div>Rider</div><div>${active.riders?.full_name || '-'}</div>
+      <div>Created</div><div>${fmt(active.created_at)}</div>
+      <div>Pin</div><div>${active.pin_lat ? active.pin_lat.toFixed(5)+', '+active.pin_lng.toFixed(5) : '-'} ${mapLink}</div>
+      ${priceRow}
+    </div>
+    <div class="toolbar" style="margin-top:10px">
+      <button id="btnLeft" class="btn btn-ghost">⟵ Shops</button>
+      <button id="btnRight" class="btn btn-accent">Refresh</button>
+      <button id="btnPadeliver" class="btn btn-primary hidden">Padeliver na po</button>
+      <button id="btnCancel" class="btn btn-danger">Cancel (5)</button>
+    </div>
+    <div id="proofs" class="toolbar" style="margin-top:6px"></div>
+  `;
+  body.appendChild(div);
+
+  const proofsWrap = document.getElementById('proofs'); const links=[];
+  if(active.proof_shop_url) links.push(`<a class="badge" target="_blank" href="${active.proof_shop_url}">VIEW PHOTO (Shop)</a>`);
+  if(active.proof_house_url) links.push(`<a class="badge" target="_blank" href="${active.proof_house_url}">VIEW PHOTO (House)</a>`);
+  proofsWrap.innerHTML = links.join(' ');
+
+  document.getElementById('btnLeft').onclick = ()=> show('shopCard');
+  document.getElementById('btnRight').onclick = ()=> renderActive();
+
+  const cancelBtn = document.getElementById('btnCancel');
+  const btnPadeliver = document.getElementById('btnPadeliver');
+
+  if(active.status==='READY_FOR_DELIVERY'){
+    btnPadeliver.classList.remove('hidden');
+    btnPadeliver.onclick = async ()=>{ await sb.from('orders').update({status:'FOR_DELIVERY'}).eq('id', active.id); toast('Padeliver request sent'); };
+    cancelBtn.remove();
+  } else {
+    btnPadeliver.classList.add('hidden');
+    if(active.status!=='FOR_PICKUP') cancelBtn.remove();
+    else {
+      const created = Date.parse(active.created_at);
+      const elapsed = Math.floor((Date.now()-created)/1000);
+      startCancel(cancelBtn, active.id, Math.max(0,5-elapsed));
+    }
+  }
+}
+
+// History toggle
+async function toggleHistory(){
+  const hist = document.getElementById('historyList');
+  const btn  = document.getElementById('toggleHist');
+  if(hist.classList.contains('hidden')){
+    const all = await fetchHistory(); hist.innerHTML='';
+    all.forEach(o=>{
+      const it=document.createElement('div'); it.className='item';
+      it.innerHTML = `<div><b>#${o.id}</b> • ${statusLabel(o.status)} • ${fmt(o.created_at)}</div>` +
+        (o.price? `<div class="small">Total: ₱${(Number(o.price||0)+60).toFixed(0)}</div>` : '') +
+        (o.proof_shop_url? `<div class="small">Shop Proof: <a href="${o.proof_shop_url}" target="_blank">view</a></div>` : '') +
+        (o.proof_house_url? `<div class="small">Delivery Proof: <a href="${o.proof_house_url}" target="_blank">view</a></div>` : '');
+      hist.appendChild(it);
+    });
+    hist.classList.remove('hidden'); btn.textContent='Hide History';
+  } else {
+    hist.classList.add('hidden'); btn.textContent='Show History';
+  }
+}
+
+// Visibility refresh
+document.addEventListener('visibilitychange', ()=>{ if(!document.hidden) renderActive(); });
+
+// Map
+let Lmap=null;
+function initMap(){
+  Lmap = L.map('map').setView([14.5995,120.9842], 13);
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom:19}).addTo(Lmap);
+  Lmap.on('click', e=>{ 
+    if(state.pinMarker) Lmap.removeLayer(state.pinMarker);
+    state.pinMarker = L.marker(e.latlng).addTo(Lmap);
+    state.pin = {lat:e.latlng.lat, lng:e.latlng.lng};
+    document.getElementById('pinText').textContent = `Selected: ${state.pin.lat.toFixed(5)}, ${state.pin.lng.toFixed(5)}`;
+  });
+}
+async function geocode(q){
+  const url='https://nominatim.openstreetmap.org/search?format=json&q='+encodeURIComponent(q);
+  const r=await fetch(url,{headers:{'Accept-Language':'en'}}); const j=await r.json();
+  if(j[0]){ const {lat,lon}=j[0]; if(!Lmap) initMap(); Lmap.setView([parseFloat(lat),parseFloat(lon)],16); } else toast('No results');
+}
+
+function wire(){
+  setGreeting();
+  document.getElementById('btnSetPin').onclick = ()=>{ document.getElementById('pinArea').classList.remove('hidden'); if(!Lmap) initMap(); };
+  document.getElementById('btnSavePin').onclick = ()=>{ if(!state.pin) return toast('Choose a pin on the map'); if(!state.me) state.me={}; state.me.pin=state.pin; saveSession(); toast('Pin saved'); };
+  document.getElementById('btnCancelPin').onclick = ()=> document.getElementById('pinArea').classList.add('hidden');
+  document.getElementById('searchBox').addEventListener('keydown', e=>{ if(e.key==='Enter') geocode(e.target.value); });
+  document.getElementById('btnUseMyLoc').onclick = ()=>{ navigator.geolocation.getCurrentPosition(p=>{ const {latitude,longitude}=p.coords; if(!Lmap) initMap(); Lmap.setView([latitude,longitude],16); if(state.pinMarker) Lmap.removeLayer(state.pinMarker); state.pinMarker=L.marker([latitude,longitude]).addTo(Lmap); state.pin={lat:latitude,lng:longitude}; document.getElementById('pinText').textContent=`Selected: ${latitude.toFixed(5)}, ${longitude.toFixed(5)}`; }, ()=>toast('Location blocked')); };
+  document.getElementById('btnLogin').onclick = login;
+
+  document.getElementById('shopSearch').addEventListener('input', (e)=>{ state.shopFilter = e.target.value; renderShopList(); });
+  document.getElementById('btnToActive').onclick = ()=>{ show('activeCard'); renderActive(); };
+
+  document.getElementById('btnBackShops').onclick = ()=> show('shopCard');
+  document.getElementById('btnLogout').onclick = doLogout;
+  document.getElementById('btnLogoutFromShop').onclick = doLogout;
+  document.getElementById('toggleHist').onclick = toggleHistory;
+}
+
+window.addEventListener('load', ()=>{ wire(); loadSession(); if(state.me){ setGreeting(); show('shopCard'); attachRealtime(); loadShops(); renderActive(); } else { show('loginCard'); if(shouldShowBanner()) setTimeout(showInstallBanner,800); } });
+</script>
+<meta http-equiv="Cache-Control" content="no-store, no-cache, must-revalidate, max-age=0"/>
+<meta http-equiv="Pragma" content="no-cache"/>
+<meta http-equiv="Expires" content="0"/>
+</head><body>
+<div class="header"><img src="assets/logo.png"/><div class="title">LONDREE APP • <span class="small">Customer</span></div><div style="margin-left:auto;font-weight:700" id="greeting">Hello</div></div>
+<div class="container">
+  <div class="card" id="loginCard">
+    <h1>Log in</h1>
+    <p class="muted">Fill in your details. Email is optional.</p>
+    <div class="row">
+      <div><label>Full name</label><input id="full_name" class="input" placeholder="Juan Dela Cruz"></div>
+      <div><label>Contact number</label><input id="contact" class="input" placeholder="09XXXXXXXXX"></div>
+      <div><label>Address</label><input id="address" class="input" placeholder="Blk 1 Lot 2, Barangay..."></div>
+      <div><label>Email (optional)</label><input id="email" class="input" placeholder="(optional)"></div>
+    </div>
+    <div class="toolbar" style="margin-top:12px">
+      <button id="btnSetPin" class="btn btn-accent">SELECT PIN</button>
+      <button id="btnLogin" class="btn btn-primary">Log In</button>
+    </div>
+    <div id="pinArea" class="hidden">
+      <div class="toolbar" style="margin-top:10px">
+        <button id="btnUseMyLoc" class="btn btn-ghost">Use My Current Location</button>
+        <input id="searchBox" class="input" placeholder="Search address (OSM Nominatim)"/>
+        <button id="btnSavePin" class="btn btn-primary">Save pin</button>
+        <button id="btnCancelPin" class="btn btn-danger">Cancel</button>
+      </div>
+      <div id="map" class="map-wrap"></div>
+      <div class="small" id="pinText"></div>
+    </div>
+  </div>
+
+  <div class="card hidden" id="shopCard">
+    <div class="toolbar-spread">
+      <div class="badge">Shop List</div>
+      <div class="toolbar">
+        <button id="btnToActive" class="btn btn-accent">Your Active Order</button>
+        <button id="btnLogoutFromShop" class="btn btn-ghost">Log out</button>
+      </div>
+    </div>
+    <div class="toolbar" style="margin-top:10px">
+      <input id="shopSearch" class="input search" placeholder="Search shop name..."/>
+    </div>
+    <div id="shopList" class="list"></div>
+  </div>
+
+  <div class="card hidden" id="activeCard">
+    <div class="toolbar" style="justify-content:space-between">
+      <div class="toolbar">
+        <button id="btnBackShops" class="btn btn-ghost">⟵ Shops</button>
+        <span class="badge">Active Order</span>
+      </div>
+      <div class="toolbar">
+        <a id="contactSupport" class="btn btn-ghost" target="_blank" href="https://www.facebook.com/share/1CVbLzcQ5H/">Contact Support</a>
+        <button id="btnLogout" class="btn btn-ghost">Log out</button>
+      </div>
+    </div>
+    <div id="activeBody"></div>
+    <div class="history" style="margin-top:10px">
+      <button id="toggleHist" class="btn btn-accent">Show History</button>
+      <div id="historyList" class="list hidden"></div>
+    </div>
+  </div>
+</div>
+<script src="strict-pin.js"></script>
+<script src="rt-boost.js?v=v1761309478"></script>
+</body></html>
